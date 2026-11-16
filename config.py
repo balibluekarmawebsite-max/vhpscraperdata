@@ -572,6 +572,14 @@ DOWNLOAD_TIMEOUT = 120
 # keep-alive just confirms it isn't bounced to /login.
 KEEPALIVE_URL = "https://e1-vhp.com/"
 
+# The keep-alive refreshes the 3 windows ONE AT A TIME; this is the pause (seconds)
+# between them so no two windows are reloading — and holding peak memory — at the
+# same moment. That overlap is what OOM-crashes the low-RAM office PC ("Aw, Snap!
+# Out of Memory"). Each window is ALSO parked on about:blank before its refresh to
+# free the previous page's memory first. Raise this if the crash still happens; set
+# it to 0 to refresh back-to-back (not recommended on the office PC).
+KEEPALIVE_STAGGER_SECONDS = 8.0
+
 # ---------------------------------------------------------------------------
 # PACING / MEMORY RELIEF
 # ---------------------------------------------------------------------------

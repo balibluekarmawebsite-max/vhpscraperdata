@@ -49,7 +49,7 @@ from pullflag import is_active
 from runlock import RunLock
 from vhp import (LoginRequired, _captcha_reset, _on_login_url, _read_login_state,
                  attempt_auto_login, click_search, dismiss_session_expired,
-                 open_report, refresh_page, wait_for_report_data)
+                 open_report, park_tab, refresh_page, wait_for_report_data)
 
 
 def setup_logging():
@@ -129,9 +129,16 @@ def touch_property(logger, prop, report, do_search):
                                prop["code"])
                 return "logged_out"
 
-        # Logged in (or just auto-logged-in). Navigate to keep the session warm. If
-        # navigating reveals a fresh logout, that IS a recovery we initiated, so try
-        # auto-login once; else hand off.
+        # Logged in (or just auto-logged-in). FIRST park this window on about:blank to
+        # FREE any heavy leftover page (e.g. a report grid left from the last scrape)
+        # BEFORE we reload — so the refresh never holds the old heavy page and the new
+        # one at the same time. This, plus the per-window stagger in main(), is the
+        # defence against the 'Aw, Snap! Out of Memory' crash. Only here, in the
+        # logged-in path, never on a login page a human may be typing into.
+        park_tab(driver, force=True)
+
+        # Navigate to keep the session warm. If navigating reveals a fresh logout,
+        # that IS a recovery we initiated, so try auto-login once; else hand off.
         try:
             # require_search=False: the home page has no SEARCH button; we only need
             # to confirm we weren't bounced to /login (an authenticated round-trip).
@@ -240,8 +247,17 @@ def main(argv):
         ka_url = getattr(config, "KEEPALIVE_URL", None) or config.REPORTS[0]["url"]
         report = {"name": "keepalive", "url": ka_url}
         results = {}
-        for prop in config.PROPERTIES:
+        props = list(config.PROPERTIES)
+        stagger = float(getattr(config, "KEEPALIVE_STAGGER_SECONDS", 8.0) or 0.0)
+        for i, prop in enumerate(props):
             results[prop["code"]] = touch_property(logger, prop, report, args.search)
+            # Stagger: let THIS window's reload finish and release its memory before
+            # the NEXT window starts reloading, so their peaks never overlap and OOM
+            # the PC. (The windows are also handled one-at-a-time, never in parallel.)
+            if stagger > 0 and i < len(props) - 1:
+                logger.info("waiting %.0fs before the next window (stagger — memory relief)",
+                            stagger)
+                time.sleep(stagger)
     finally:
         lock.release()
 

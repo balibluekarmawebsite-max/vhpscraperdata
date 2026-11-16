@@ -2222,12 +2222,15 @@ def _pace_filter():
         time.sleep(s)
 
 
-def park_tab(driver, settle=None):
+def park_tab(driver, settle=None, force=False):
     """Park the tab on about:blank so Chrome frees the heavy report's DOM/memory
     before the next render — the main defence against the 'Aw, Snap! Out of Memory'
-    crash when reports run back-to-back. Best-effort; never raises. No-op when
-    config.PACING['park_between_reports'] is false."""
-    if not (getattr(config, "PACING", {}) or {}).get("park_between_reports", True):
+    crash when reports run back-to-back. Best-effort; never raises.
+
+    No-op when config.PACING['park_between_reports'] is false, UNLESS force=True
+    (the keep-alive always parks before its refresh, since parking is its main memory
+    guard — that toggle only governs the scrape run's between-report parking)."""
+    if not force and not (getattr(config, "PACING", {}) or {}).get("park_between_reports", True):
         return
     try:
         driver.get("about:blank")
