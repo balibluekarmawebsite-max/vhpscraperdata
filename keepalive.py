@@ -48,8 +48,9 @@ from browser import ensure_window, kill_stale_chromedrivers
 from pullflag import is_active
 from runlock import RunLock
 from vhp import (LoginRequired, _captcha_reset, _on_login_url, _read_login_state,
-                 attempt_auto_login, click_search, dismiss_session_expired,
-                 open_report, park_tab, refresh_page, wait_for_report_data)
+                 attempt_auto_login, click_search, dismiss_blocking_popup,
+                 dismiss_session_expired, open_report, park_tab, refresh_page,
+                 wait_for_report_data)
 
 
 def setup_logging():
@@ -164,6 +165,13 @@ def touch_property(logger, prop, report, do_search):
         # timer) and flushes page memory. This is the 5-min "refresh" that keeps the
         # session logged in.
         refresh_page(driver)
+
+        # A fresh home-page load can re-show VHP's "Release Note" modal; close it so
+        # the window is left clean and the morning scrape doesn't meet a blocking
+        # popup. (If it reappears, the scrape's own click_search/configure_report
+        # close it too.)
+        if dismiss_blocking_popup(driver):
+            logger.info("[%s] closed a VHP release-note/announcement popup", prop["code"])
 
         if do_search:
             try:

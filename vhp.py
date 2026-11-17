@@ -201,6 +201,71 @@ def dismiss_session_expired(driver):
     return not _session_expired(driver)  # True only if it actually closed
 
 
+# ---------------------------------------------------------------------------
+# release-note / announcement popups (a blocking modal, NOT a logout)
+# ---------------------------------------------------------------------------
+# After a VHP version bump a "Release Note vX.Y" modal pops over the home page
+# (Quasar/Element dialog, CLOSE + READ MORE buttons). The window stays logged in,
+# but the dialog's backdrop sits ON TOP of the page and swallows clicks, so SEARCH
+# and the filter controls stop responding and the scrape stalls. We find such a
+# dialog and click its CLOSE.
+_POPUP_DIALOG_XPATH = (
+    "//div[contains(@class,'q-dialog') or contains(@class,'el-dialog') "
+    "or contains(@class,'el-message-box') or contains(@class,'q-card') "
+    "or @role='dialog' or @role='alertdialog']")
+# A CLOSE / dismiss control INSIDE a given dialog: a button labelled CLOSE, or the
+# Quasar/Element dialog X-close control.
+_CLOSE_IN_DIALOG_XPATH = (
+    ".//button[contains({c}, 'CLOSE')]"
+    " | .//button[.//span[contains({c}, 'CLOSE')]]"
+    " | .//button[contains(concat(' ',normalize-space(@class),' '),' q-dialog__close ')]"
+    " | .//*[contains(concat(' ',normalize-space(@class),' '),' el-dialog__headerbtn ')]"
+    " | .//button[@aria-label='Close' or @aria-label='close']"
+).format(c=_ci("."))
+# Wording that positively marks an announcement/release-note modal (safe to close).
+_NOTE_WORDS = ("RELEASE NOTE", "CHANGELOG", "WHAT'S NEW", "WHATS NEW", "ANNOUNCEMENT")
+
+
+def dismiss_blocking_popup(driver):
+    """Close VHP's 'Release Note' / announcement modal if one is up. Best-effort;
+    never raises. Returns True if it dismissed at least one popup.
+
+    Safe by design:
+      * SKIPS the 'session expired' dialog — that needs OK + a human re-login and is
+        handled by dismiss_session_expired(), not here.
+      * SKIPS any dialog that contains form inputs UNLESS its text clearly names a
+        release note / announcement — so a real data dialog is never closed out from
+        under the scrape.
+      * Only ever clicks a CLOSE / X control, never a primary/confirm action.
+
+    Call it after navigating and again right before SEARCH: the modal can appear a
+    beat after the page renders, and its backdrop is what blocks the click."""
+    dismissed = False
+    for cont in driver.find_elements(By.XPATH, _POPUP_DIALOG_XPATH):
+        try:
+            if not cont.is_displayed():
+                continue
+            txt = (cont.text or "").upper()
+            # Never touch the logout dialog (OK -> re-login path).
+            if ("SESSION" in txt and "EXPIRED" in txt) or "RE-LOGIN" in txt or "RELOGIN" in txt:
+                continue
+            closers = [b for b in cont.find_elements(By.XPATH, _CLOSE_IN_DIALOG_XPATH)
+                       if _disp_safe(b)]
+            if not closers:
+                continue
+            is_note = any(w in txt for w in _NOTE_WORDS)
+            # A dialog that carries inputs is likely a real data/entry dialog — leave
+            # it alone unless its text clearly marks it an announcement/release note.
+            if not is_note and cont.find_elements(By.XPATH, ".//input"):
+                continue
+            _force_click(driver, closers[0])  # fires even behind the backdrop
+            time.sleep(0.8)  # let the modal animate out
+            dismissed = True
+        except Exception:  # noqa: BLE001 - stale element mid-close, keep scanning
+            continue
+    return dismissed
+
+
 def is_logged_in(driver):
     """True unless a visible login field OR the 'session expired' dialog is on screen."""
     time.sleep(1)  # let the SPA settle after navigation
@@ -913,6 +978,7 @@ def open_report(driver, report, require_search=True):
         # No SEARCH button to wait on. Give the SPA time to hydrate, then make sure
         # we weren't bounced to login before handing the page to the caller.
         time.sleep(4.0)
+        dismiss_blocking_popup(driver)  # close a Release-Note/announcement modal if up
         if _session_expired(driver):
             dismiss_session_expired(driver)
             raise LoginRequired(
@@ -2255,6 +2321,10 @@ def configure_report(driver, report):
     if not (report.get("dropdowns") or report.get("checkboxes")
             or report.get("segment_untick")):
         return
+    # A Release-Note/announcement modal's backdrop would swallow every filter click
+    # (and the panel toggle) — close it first if it's up.
+    if dismiss_blocking_popup(driver):
+        print("    (config) closed a VHP release-note/announcement popup")
     # VHP's collapse toggle hides the whole filter panel off-screen -> expand first,
     # or every dropdown/checkbox/segment click lands out-of-bounds.
     try:
@@ -3025,6 +3095,10 @@ def click_search(driver):
     or dropdown can re-render the toolbar between finding the button and clicking
     it (StaleElementReferenceException), so re-find and retry."""
     last = None
+    # A Release-Note/announcement modal's backdrop sits ON TOP of the page and eats
+    # the SEARCH click (the window stays logged in, the pull just stalls). Close it
+    # before clicking, and again on each retry in case it appeared a beat late.
+    dismiss_blocking_popup(driver)
     for _ in range(4):
         try:
             btn = WebDriverWait(driver, 30).until(
@@ -3033,6 +3107,7 @@ def click_search(driver):
             return
         except WebDriverException as exc:  # includes StaleElementReferenceException
             last = exc
+            dismiss_blocking_popup(driver)  # a late modal may be what's intercepting
             time.sleep(0.5)
     if last is not None:
         raise last
