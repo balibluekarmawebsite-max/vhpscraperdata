@@ -312,15 +312,156 @@ def _first_visible(driver, selectors):
     return None
 
 
+def _val_of(el):
+    try:
+        return el.get_attribute("value") or ""
+    except Exception:  # noqa: BLE001 - stale element
+        return ""
+
+
+def _attrs_lower(el):
+    """The identifying attributes of a field as one lowercased blob, so we can tell
+    WHAT a field is (username / hotel-code / captcha) whichever attribute VHP uses."""
+    try:
+        return " ".join(el.get_attribute(a) or "" for a in
+                        ("data-cy", "name", "id", "placeholder", "aria-label",
+                         "autocomplete")).lower()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _looks_like_hotelcode(el):
+    """True if an input is VHP's hotel-code selector (the '@bkvillage' field the
+    v8.7+ login form added beside the username) — we must NOT type the username into
+    it. Matched by hotel-ish attributes OR a value that starts with '@' (the code)."""
+    blob = _attrs_lower(el)
+    if any(w in blob for w in ("hotelcode", "hotel-code", "hotel_code", "hotelid",
+                               "hotel", "property-select", "propertycode", "outlet")):
+        return True
+    return _val_of(el).startswith("@")
+
+
+def _looks_like_captcha(el):
+    return "captcha" in _attrs_lower(el)
+
+
+# Username input: prefer stable attributes. The v8.7+ form also renders a hotel-code
+# dropdown ('@bkvillage') and the CAPTCHA box — a bare 'input[type=text]' fallback
+# would wrongly grab one of those, so _find_username_field skips them.
+_USERNAME_SELECTORS = [
+    "input[data-cy='username-input-login']",
+    "input[placeholder='Username']",
+    "input[placeholder*='sername' i]",
+    "input[name='username']",
+    "input[name='user']",
+    "input[name='email']",
+    "input[type='email']",
+]
+
+
+def _find_username_field(driver):
+    """The login form's USERNAME input, never the hotel-code dropdown or CAPTCHA box.
+    Returns the element or None."""
+    for sel in _USERNAME_SELECTORS:
+        for el in driver.find_elements(By.CSS_SELECTOR, sel):
+            try:
+                if (el.is_displayed() and not _looks_like_hotelcode(el)
+                        and not _looks_like_captcha(el)):
+                    return el
+            except Exception:  # noqa: BLE001 - stale element, keep looking
+                continue
+    # Last resort: the first visible text input that is NOT the hotel-code / CAPTCHA.
+    for el in driver.find_elements(By.CSS_SELECTOR, "input[type='text'], input:not([type])"):
+        try:
+            if (el.is_displayed() and not _looks_like_hotelcode(el)
+                    and not _looks_like_captcha(el)):
+                return el
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def _hotelcode_field(driver):
+    """The separate hotel-code selector ('@bkvillage') the v8.7+ login form shows next
+    to the username, if present. None on the older single-field form. Detected by a
+    visible input whose value already starts with '@' (the code is URL-prefilled)."""
+    for el in driver.find_elements(By.CSS_SELECTOR, "input"):
+        try:
+            if el.is_displayed() and _val_of(el).startswith("@"):
+                return el
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def _username_for_form(driver, stored_user):
+    """What to type into the USERNAME box for the form that's actually on screen.
+
+    The v8.7+ login form split the old 'PutuBK21@bkvillage' into a Username box plus a
+    separate '@bkvillage' hotel-code dropdown (URL-prefilled), so the box now wants
+    just 'PutuBK21'. The older single-field form wants the whole 'PutuBK21@bkvillage'.
+    We adapt: strip a trailing '@hotelcode' ONLY when that separate field is present,
+    so the same stored credential keeps working across the version change."""
+    if not stored_user or "@" not in stored_user:
+        return stored_user
+    if _hotelcode_field(driver) is not None:
+        return stored_user.split("@", 1)[0]  # new split form -> user part only
+    return stored_user                        # old single-field form -> full value
+
+
 def _login_form(driver):
     """Return (username_el, password_el, submit_el_or_None) if a login form is
     visible on screen, else None."""
     pwd = _first_visible(driver, _PASS_SELECTORS)
     if pwd is None:
         return None
-    user = _first_visible(driver, _USER_SELECTORS)
+    user = _find_username_field(driver)
     submit = _first_visible(driver, _SUBMIT_SELECTORS)
     return user, pwd, submit
+
+
+# JS: enumerate the visible controls on the login form, PII-safe (the hotel code —
+# public, starts with '@' — is shown; every other value is reduced to a length). Used
+# by inspect_login.py to see how a NEW VHP version lays the login form out.
+_DUMP_LOGIN_JS = r"""
+var out = [];
+function vis(e){ try{var r=e.getBoundingClientRect(); return r.width>=1 && r.height>=1;}catch(_){return false;} }
+var nodes = document.querySelectorAll("input, select, textarea, button, [role='combobox'], .q-select");
+for (var i=0;i<nodes.length;i++){
+  var e = nodes[i];
+  if(!vis(e)) continue;
+  var tag=(e.tagName||'').toLowerCase();
+  var v = (e.value!=null? String(e.value) : '');
+  var startsAt = (v.charAt(0)==='@');
+  var valShown = (startsAt && v.length<=24) ? v : (v.length? '('+v.length+' chars)' : '(empty)');
+  out.push({
+    tag: tag,
+    type: e.getAttribute('type')||'',
+    data_cy: e.getAttribute('data-cy')||'',
+    name: e.getAttribute('name')||'',
+    id: e.id||'',
+    placeholder: e.getAttribute('placeholder')||'',
+    aria: e.getAttribute('aria-label')||'',
+    autocomplete: e.getAttribute('autocomplete')||'',
+    readonly: e.hasAttribute('readonly'),
+    role: e.getAttribute('role')||'',
+    cls: String(e.className||'').slice(0,70),
+    text: (tag==='button'? String(e.textContent||'').trim().slice(0,30) : ''),
+    value: valShown
+  });
+}
+return out;
+"""
+
+
+def dump_login_fields(driver):
+    """PII-safe list of the visible controls on VHP's login page (tag, type, data-cy,
+    name, placeholder, ... + a MASKED value). Best-effort; [] on error."""
+    try:
+        rows = driver.execute_script(_DUMP_LOGIN_JS)
+        return rows if isinstance(rows, list) else []
+    except Exception:  # noqa: BLE001
+        return []
 
 
 def _is_crash_page(driver):
@@ -715,6 +856,22 @@ def attempt_auto_login(driver, prop, recovery, logger=None):
     # WE filled so we can clear it again on failure.
     user_el, pwd_el, submit_el = form
     creds = config.get_credentials(prop["code"])
+    # Adapt the username to the form that's on screen: the v8.7+ form has a separate
+    # '@hotelcode' dropdown, so the Username box wants just the user part; the old
+    # single-field form wants the whole 'user@hotelcode'. (No-op when there's no '@'.)
+    want_user = _username_for_form(driver, creds[0]) if creds else None
+    # Log which field we picked + what we'll type (masked), so a future form change is
+    # easy to see in keepalive.log rather than guessing from an empty 'Username'.
+    try:
+        _log("username field: data-cy={!r} name={!r} placeholder={!r}; typing {} char(s){}".format(
+            (user_el.get_attribute("data-cy") if user_el is not None else None),
+            (user_el.get_attribute("name") if user_el is not None else None),
+            (user_el.get_attribute("placeholder") if user_el is not None else None),
+            (len(want_user) if want_user else 0),
+            " (stripped @hotelcode for the split form)"
+            if (creds and want_user and want_user != creds[0]) else ""))
+    except Exception:  # noqa: BLE001 - logging must never break login
+        pass
     filled = []
     if creds:
         # Set each field to EXACTLY our stored value, handling autofill + Vue inputs
@@ -722,7 +879,7 @@ def attempt_auto_login(driver, prop, recovery, logger=None):
         # 'PutuBK21@bkubudPutuBK21@bkubud...' bug). If it already holds the right
         # value we leave it; if it can't be set cleanly we DON'T submit.
         if user_el is not None:
-            if not _set_login_field(driver, user_el, creds[0]):
+            if not _set_login_field(driver, user_el, want_user):
                 _log("couldn't set the username cleanly (a stale/autofilled value "
                      "wouldn't clear) — NOT submitting, to avoid a concatenated login")
                 _clear_fields([user_el, pwd_el])
@@ -791,7 +948,7 @@ def attempt_auto_login(driver, prop, recovery, logger=None):
     # Final guard: re-assert the username/password right before submitting, in case
     # the browser re-autofilled (and re-concatenated) them after we set them. Abort
     # rather than submit a bad login (which would just burn the breaker + lock risk).
-    if creds and not (_set_login_field(driver, user_el, creds[0])
+    if creds and not (_set_login_field(driver, user_el, want_user)
                       and _set_login_field(driver, pwd_el, creds[1])):
         _log("username/password drifted before submit and couldn't be reset — "
              "NOT submitting")
